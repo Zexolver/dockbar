@@ -8,7 +8,7 @@
 // @include         explorer.exe
 // @architecture    x86-64
 // @architecture    arm64
-// @compilerOptions -lgdi32 -luser32
+// @compilerOptions -lgdi32 -luser32 -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -42,6 +42,7 @@ Pair with a taskbar styler mod if you want to tweak the pill's own material.
 
 #include <windhawk_utils.h>
 #include <windows.h>
+#include <commctrl.h>
 
 static struct {
     int widthPct;
