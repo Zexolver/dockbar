@@ -40,8 +40,8 @@ Pair with a taskbar styler mod if you want to tweak the pill's own material.
 */
 // ==/WindhawkModSettings==
 
+#include <windhawk_utils.h>
 #include <windows.h>
-#include <utility>
 
 static struct {
     int widthPct;
@@ -50,7 +50,7 @@ static struct {
     bool fullWork;
 } g;
 
-static bool g_hooksActive = true;
+static bool g_unloading = false;
 
 static void LoadSettings() {
     g.widthPct = Wh_GetIntSetting(L"pillWidthPercent");
@@ -63,7 +63,20 @@ static void LoadSettings() {
     g.fullWork = Wh_GetIntSetting(L"fullWorkArea") != 0;
 }
 
-// ---- Pill: clip the taskbar window to a rounded rect --------------------
+// ---- Taskbar windows -----------------------------------------------------
+
+static bool IsTaskbarClass(HWND hwnd, bool* primary) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+    WCHAR cls[64];
+    if (!GetClassNameW(hwnd, cls, 64)) return false;
+    if (!wcscmp(cls, L"Shell_TrayWnd")) { *primary = true; return true; }
+    if (!wcscmp(cls, L"Shell_SecondaryTrayWnd")) { *primary = false; return true; }
+    return false;
+}
+
+// ---- Pill: clip the taskbar window to a rounded rect ---------------------
 
 static void ApplyRegion(HWND hwnd, bool remove) {
     if (remove) {
@@ -80,103 +93,86 @@ static void ApplyRegion(HWND hwnd, bool remove) {
     if (bottom <= top) { top = 0; bottom = h; }
     HRGN rgn = CreateRoundRectRgn(left, top, left + pw + 1, bottom + 1,
                                   g.radius * 2, g.radius * 2);
-    // System owns rgn after a successful SetWindowRgn.
     if (!SetWindowRgn(hwnd, rgn, TRUE)) DeleteObject(rgn);
 }
 
 static BOOL CALLBACK EnumTaskbars(HWND hwnd, LPARAM lp) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId()) return TRUE;
-    WCHAR cls[64];
-    if (!GetClassNameW(hwnd, cls, 64)) return TRUE;
-    if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd"))
-        return TRUE;
-    ApplyRegion(hwnd, lp == 0);
+    bool primary;
+    if (IsTaskbarClass(hwnd, &primary)) ApplyRegion(hwnd, lp == 0);
     return TRUE;
 }
 
-// Re-apply the region periodically (covers resize, DPI, monitor changes,
-// new secondary taskbars) without needing window subclassing.
-static void SetWorkAreas(bool full);
+// ---- Full-screen work area: keep Windows' auto-hide state, never hide ----
+// With auto-hide on, Windows reserves no work area, so windows maximize over
+// the whole monitor. We stop the taskbar from actually hiding, so it stays
+// pinned on screen as a dock above the windows.
+
+constexpr UINT kTraySettingMessage = WM_USER + 0x1CA;  // TrayUI private setting msg
+constexpr WPARAM kAutoHideGet = 3;
+constexpr WPARAM kAutoHideSet = 4;
+
+using TrayUI_Hide_t = void(WINAPI*)(void*);
+static TrayUI_Hide_t TrayUI_Hide_Orig;
+using CSecondaryTray_AutoHide_t = void(WINAPI*)(void*, bool);
+static CSecondaryTray_AutoHide_t CSecondaryTray_AutoHide_Orig;
+
+static bool KeepShown() {
+    return !g_unloading && g.fullWork && TrayUI_Hide_Orig;
+}
+
+static void WINAPI TrayUI_Hide_Hook(void* self) {
+    if (!KeepShown()) return TrayUI_Hide_Orig(self);
+}
+
+static void WINAPI CSecondaryTray_AutoHide_Hook(void* self, bool b) {
+    if (!KeepShown()) return CSecondaryTray_AutoHide_Orig(self, b);
+}
+
+static bool g_managing = false;
+static bool g_before = false;
+
+static void ApplyAutoHide() {
+    HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tb) return;
+    if (KeepShown()) {
+        if (!g_managing) {
+            g_before = SendMessageW(tb, kTraySettingMessage, kAutoHideGet, 0) != 0;
+            g_managing = true;
+            Wh_SetIntValue(L"autoHideBefore", g_before);
+        }
+        SendMessageW(tb, kTraySettingMessage, kAutoHideSet, TRUE);
+    } else if (g_managing) {
+        SendMessageW(tb, kTraySettingMessage, kAutoHideSet, g_before);
+        g_managing = false;
+    }
+}
+
+static bool HookTaskbarDll() {
+    HMODULE module = LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return false;
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {{LR"(public: void __cdecl TrayUI::_Hide(void))"},
+         &TrayUI_Hide_Orig, TrayUI_Hide_Hook, true},
+        {{LR"(private: void __cdecl CSecondaryTray::_AutoHide(bool))"},
+         &CSecondaryTray_AutoHide_Orig, CSecondaryTray_AutoHide_Hook, true},
+    };
+    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
+}
+
+// ---- Housekeeping --------------------------------------------------------
+
 static HANDLE g_thread, g_stop;
 
 static DWORD WINAPI Worker(LPVOID) {
     while (WaitForSingleObject(g_stop, 500) == WAIT_TIMEOUT)
-    {
         EnumWindows(EnumTaskbars, 1);
-        if (g.fullWork) SetWorkAreas(true);
-    }
     return 0;
-}
-
-// ---- Work area: stop the taskbar reserving space -------------------------
-
-using SystemParametersInfoW_t = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT);
-static SystemParametersInfoW_t SystemParametersInfoW_Orig;
-
-static BOOL WINAPI SystemParametersInfoW_Hook(UINT action, UINT param,
-                                              PVOID pv, UINT flags) {
-    if (g_hooksActive && g.fullWork && action == SPI_SETWORKAREA && pv) {
-        RECT want = *(RECT*)pv;
-        HMONITOR mon = MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {sizeof(mi)};
-        if (GetMonitorInfoW(mon, &mi)) {
-            RECT full = mi.rcMonitor;
-            return SystemParametersInfoW_Orig(action, param, &full, flags);
-        }
-    }
-    return SystemParametersInfoW_Orig(action, param, pv, flags);
-}
-
-// Set each monitor's work area ourselves (explorer may not call SPI itself).
-static BOOL CALLBACK FindTray(HWND hwnd, LPARAM lp) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId()) return TRUE;
-    WCHAR cls[64];
-    if (!GetClassNameW(hwnd, cls, 64)) return TRUE;
-    if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd"))
-        return TRUE;
-    auto* p = (std::pair<HMONITOR, RECT>*)lp;
-    RECT r;
-    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != p->first ||
-        !GetWindowRect(hwnd, &r))
-        return TRUE;
-    MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(p->first, &mi);
-    RECT& w = p->second;
-    int midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
-    int midX = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
-    if (r.right - r.left >= r.bottom - r.top) {
-        if (r.top >= midY) w.bottom = r.top; else w.top = r.bottom;
-    } else {
-        if (r.left >= midX) w.right = r.left; else w.left = r.right;
-    }
-    return TRUE;
-}
-
-static BOOL CALLBACK MonitorProc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
-    bool full = lp != 0;
-    MONITORINFO mi = {sizeof(mi)};
-    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
-    std::pair<HMONITOR, RECT> p(mon, mi.rcMonitor);
-    if (!full) EnumWindows(FindTray, (LPARAM)&p);
-    if (!EqualRect(&mi.rcWork, &p.second))
-        SystemParametersInfoW_Orig(SPI_SETWORKAREA, 0, &p.second,
-                                   SPIF_SENDCHANGE);
-    return TRUE;
-}
-
-static void SetWorkAreas(bool full) {
-    if (SystemParametersInfoW_Orig)
-        EnumDisplayMonitors(nullptr, nullptr, MonitorProc, full ? 1 : 0);
 }
 
 BOOL Wh_ModInit() {
     LoadSettings();
-    Wh_SetFunctionHook((void*)SystemParametersInfoW, (void*)SystemParametersInfoW_Hook,
-                       (void**)&SystemParametersInfoW_Orig);
+    if (!HookTaskbarDll())
+        Wh_Log(L"taskbar.dll symbols not found; full work area unavailable");
     return TRUE;
 }
 
@@ -184,23 +180,23 @@ void Wh_ModAfterInit() {
     g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     EnumWindows(EnumTaskbars, 1);
-    SetWorkAreas(g.fullWork);
+    ApplyAutoHide();
 }
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
     EnumWindows(EnumTaskbars, 1);
-    SetWorkAreas(g.fullWork);
+    ApplyAutoHide();
 }
 
 void Wh_ModUninit() {
-    g_hooksActive = false;
+    g_unloading = true;
     if (g_thread) {
         SetEvent(g_stop);
         WaitForSingleObject(g_thread, 3000);
         CloseHandle(g_thread);
         CloseHandle(g_stop);
     }
+    ApplyAutoHide();  // restores the user's auto-hide setting
     EnumWindows(EnumTaskbars, 0);
-    SetWorkAreas(false);
 }
