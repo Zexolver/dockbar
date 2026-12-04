@@ -41,6 +41,7 @@ Pair with a taskbar styler mod if you want to tweak the pill's own material.
 // ==/WindhawkModSettings==
 
 #include <windows.h>
+#include <utility>
 
 static struct {
     int widthPct;
@@ -101,7 +102,10 @@ static HANDLE g_thread, g_stop;
 
 static DWORD WINAPI Worker(LPVOID) {
     while (WaitForSingleObject(g_stop, 500) == WAIT_TIMEOUT)
+    {
         EnumWindows(EnumTaskbars, 1);
+        if (g.fullWork) SetWorkAreas(true);
+    }
     return 0;
 }
 
@@ -124,10 +128,48 @@ static BOOL WINAPI SystemParametersInfoW_Hook(UINT action, UINT param,
     return SystemParametersInfoW_Orig(action, param, pv, flags);
 }
 
-// Ask explorer to recompute its work area.
-static void NudgeWorkArea() {
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (tray) SendNotifyMessageW(tray, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+// Set each monitor's work area ourselves (explorer may not call SPI itself).
+static BOOL CALLBACK FindTray(HWND hwnd, LPARAM lp) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    WCHAR cls[64];
+    if (!GetClassNameW(hwnd, cls, 64)) return TRUE;
+    if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd"))
+        return TRUE;
+    auto* p = (std::pair<HMONITOR, RECT>*)lp;
+    RECT r;
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != p->first ||
+        !GetWindowRect(hwnd, &r))
+        return TRUE;
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(p->first, &mi);
+    RECT& w = p->second;
+    int midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+    int midX = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
+    if (r.right - r.left >= r.bottom - r.top) {
+        if (r.top >= midY) w.bottom = r.top; else w.top = r.bottom;
+    } else {
+        if (r.left >= midX) w.right = r.left; else w.left = r.right;
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK MonitorProc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
+    bool full = lp != 0;
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+    std::pair<HMONITOR, RECT> p(mon, mi.rcMonitor);
+    if (!full) EnumWindows(FindTray, (LPARAM)&p);
+    if (!EqualRect(&mi.rcWork, &p.second))
+        SystemParametersInfoW_Orig(SPI_SETWORKAREA, 0, &p.second,
+                                   SPIF_SENDCHANGE);
+    return TRUE;
+}
+
+static void SetWorkAreas(bool full) {
+    if (SystemParametersInfoW_Orig)
+        EnumDisplayMonitors(nullptr, nullptr, MonitorProc, full ? 1 : 0);
 }
 
 BOOL Wh_ModInit() {
@@ -141,13 +183,13 @@ void Wh_ModAfterInit() {
     g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     EnumWindows(EnumTaskbars, 1);
-    NudgeWorkArea();
+    SetWorkAreas(g.fullWork);
 }
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
     EnumWindows(EnumTaskbars, 1);
-    NudgeWorkArea();
+    SetWorkAreas(g.fullWork);
 }
 
 void Wh_ModUninit() {
@@ -159,5 +201,5 @@ void Wh_ModUninit() {
         CloseHandle(g_stop);
     }
     EnumWindows(EnumTaskbars, 0);
-    NudgeWorkArea();
+    SetWorkAreas(false);
 }
