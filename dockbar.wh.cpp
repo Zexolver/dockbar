@@ -8,7 +8,7 @@
 // @include         explorer.exe
 // @architecture    x86-64
 // @architecture    arm64
-// @compilerOptions -lgdi32 -luser32 -lcomctl32
+// @compilerOptions -lgdi32 -luser32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -40,9 +40,7 @@ Pair with a taskbar styler mod if you want to tweak the pill's own material.
 */
 // ==/WindhawkModSettings==
 
-#include <windhawk_utils.h>
 #include <windows.h>
-#include <commctrl.h>
 
 static struct {
     int widthPct;
@@ -85,20 +83,6 @@ static void ApplyRegion(HWND hwnd, bool remove) {
     if (!SetWindowRgn(hwnd, rgn, TRUE)) DeleteObject(rgn);
 }
 
-static LRESULT CALLBACK TaskbarSubclass(HWND hwnd, UINT msg, WPARAM wp,
-                                        LPARAM lp, DWORD_PTR) {
-    LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-    switch (msg) {
-        case WM_SIZE:
-        case WM_WINDOWPOSCHANGED:
-        case WM_DISPLAYCHANGE:
-        case WM_DPICHANGED:
-            ApplyRegion(hwnd, false);
-            break;
-    }
-    return r;
-}
-
 static BOOL CALLBACK EnumTaskbars(HWND hwnd, LPARAM lp) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -107,15 +91,18 @@ static BOOL CALLBACK EnumTaskbars(HWND hwnd, LPARAM lp) {
     if (!GetClassNameW(hwnd, cls, 64)) return TRUE;
     if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd"))
         return TRUE;
-    bool attach = lp != 0;
-    if (attach) {
-        WindhawkUtils::SetWindowSubclassFromAnyThread(hwnd, TaskbarSubclass, 0);
-        ApplyRegion(hwnd, false);
-    } else {
-        WindhawkUtils::RemoveWindowSubclassFromAnyThread(hwnd, TaskbarSubclass);
-        ApplyRegion(hwnd, true);
-    }
+    ApplyRegion(hwnd, lp == 0);
     return TRUE;
+}
+
+// Re-apply the region periodically (covers resize, DPI, monitor changes,
+// new secondary taskbars) without needing window subclassing.
+static HANDLE g_thread, g_stop;
+
+static DWORD WINAPI Worker(LPVOID) {
+    while (WaitForSingleObject(g_stop, 500) == WAIT_TIMEOUT)
+        EnumWindows(EnumTaskbars, 1);
+    return 0;
 }
 
 // ---- Work area: stop the taskbar reserving space -------------------------
@@ -151,6 +138,8 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModAfterInit() {
+    g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     EnumWindows(EnumTaskbars, 1);
     NudgeWorkArea();
 }
@@ -163,6 +152,12 @@ void Wh_ModSettingsChanged() {
 
 void Wh_ModUninit() {
     g_hooksActive = false;
+    if (g_thread) {
+        SetEvent(g_stop);
+        WaitForSingleObject(g_thread, 3000);
+        CloseHandle(g_thread);
+        CloseHandle(g_stop);
+    }
     EnumWindows(EnumTaskbars, 0);
     NudgeWorkArea();
 }
