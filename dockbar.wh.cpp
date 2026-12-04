@@ -98,6 +98,7 @@ static BOOL CALLBACK EnumTaskbars(HWND hwnd, LPARAM lp) {
 
 // Re-apply the region periodically (covers resize, DPI, monitor changes,
 // new secondary taskbars) without needing window subclassing.
+static void SetWorkAreas(bool full);
 static HANDLE g_thread, g_stop;
 
 static DWORD WINAPI Worker(LPVOID) {
